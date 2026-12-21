@@ -3,7 +3,63 @@ import csv
 import random
 import sys
 from pathlib import Path
-from typing import List, Dict, Tuple
+from typing import Any, List, Dict, Tuple
+
+
+class OfflineTrajectoryDataset:
+    """Load and validate a JSONL trajectory log.
+
+    Each non-blank line must be a JSON object with at least ``state`` and
+    ``action`` keys (extra keys such as ``next_state`` or ``reward`` are kept).
+    Merged in from solo-self-supervised-on-policy-rl (repo consolidation
+    Phase 2); that repo is archived and this is now the maintained copy.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._steps: List[Dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            raise FileNotFoundError(f"Trajectory file not found: {self.path}")
+        with self.path.open("r", encoding="utf-8") as f:
+            for line_no, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    step = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON on line {line_no}: {exc}") from exc
+                if not isinstance(step, dict):
+                    raise ValueError(f"Line {line_no} is not a JSON object")
+                if "state" not in step or "action" not in step:
+                    raise ValueError(f"Missing required keys on line {line_no}")
+                self._steps.append(step)
+
+    def __len__(self) -> int:
+        return len(self._steps)
+
+    @property
+    def steps(self) -> List[Dict[str, Any]]:
+        """Validated steps, in file order (a copy, so callers can't mutate us)."""
+        return list(self._steps)
+
+    def sample_task(
+        self, rng: random.Random | None = None
+    ) -> Tuple[Any, Any]:
+        """Return a random (state, next_action) self-supervised task.
+
+        Pass a seeded ``random.Random`` for reproducible sampling.
+        """
+        if len(self._steps) < 2:
+            raise RuntimeError("Not enough steps to create a task")
+        idx = (rng or random).randint(0, len(self._steps) - 2)
+        state = self._steps[idx]["state"]
+        next_action = self._steps[idx + 1]["action"]
+        return state, next_action
+
 
 class SoloRL:
     """Core class for the SOLO self‑supervised RL pipeline.
@@ -20,10 +76,14 @@ class SoloRL:
     # Data loading
     # ---------------------------------------------------------------------
     def load_trajectories(self, path: str) -> None:
-        """Load trajectories from a CSV or JSON file.
+        """Load trajectories from a CSV, JSON, or JSONL file.
 
         CSV format: state,action,next_state (no header)
         JSON format: list of objects with keys "state", "action", "next_state"
+        JSONL format: one JSON object per line with "state" and "action"
+            (validated by OfflineTrajectoryDataset). "next_state" is taken
+            from the step when present, otherwise from the next step's
+            "state"; a trailing step with neither is dropped.
         """
         p = Path(path)
         if not p.is_file():
@@ -41,8 +101,22 @@ class SoloRL:
                     (item["state"], item["action"], item["next_state"]) for item in data
                     if {"state", "action", "next_state"}.issubset(item)
                 ]
+        elif p.suffix.lower() == ".jsonl":
+            steps = OfflineTrajectoryDataset(p).steps
+            trajectories: List[Tuple[str, str, str]] = []
+            for i, step in enumerate(steps):
+                if "next_state" in step:
+                    next_state = step["next_state"]
+                elif i + 1 < len(steps):
+                    next_state = steps[i + 1]["state"]
+                else:
+                    continue
+                trajectories.append(
+                    (str(step["state"]), str(step["action"]), str(next_state))
+                )
+            self.trajectories = trajectories
         else:
-            raise ValueError("Unsupported file type. Use .csv or .json")
+            raise ValueError("Unsupported file type. Use .csv, .json or .jsonl")
         if not self.trajectories:
             raise ValueError("No valid trajectories loaded")
 
@@ -124,10 +198,26 @@ class SoloRL:
 def _print_usage() -> None:
     print("Usage: python -m src.app <command> [options]")
     print("Commands:")
-    print("  load <path>          Load trajectories from CSV/JSON")
+    print("  load <path>          Load trajectories from CSV/JSON/JSONL")
+    print("  inspect <path> [--seed N]")
+    print("                       Validate a JSONL trajectory log and show a")
+    print("                       randomly sampled (state, next_action) task")
     print("  tasks                Generate and display self‑supervised tasks")
     print("  train <episodes>     Train a simple policy (default 10 episodes)")
     print("  export <out_path>    Export the trained policy to JSON")
+
+def _inspect(path: str, seed: int | None = None) -> None:
+    """CLI inspector merged from solo-self-supervised-on-policy-rl."""
+    try:
+        ds = OfflineTrajectoryDataset(path)
+        print(f"Loaded {len(ds)} steps from {path}")
+        rng = random.Random(seed) if seed is not None else None
+        state, action = ds.sample_task(rng=rng)
+        print("Sample task:")
+        print(f"  State : {state!r}")
+        print(f"  Next action (target) : {action!r}")
+    except Exception as exc:
+        print(f"Error: {exc}")
 
 def main(argv: List[str] | None = None) -> None:
     if argv is None:
@@ -140,6 +230,18 @@ def main(argv: List[str] | None = None) -> None:
     if cmd == "load" and len(argv) == 2:
         rl.load_trajectories(argv[1])
         print(f"Loaded {len(rl.trajectories)} trajectories.")
+    elif cmd == "inspect" and len(argv) in (2, 4):
+        seed = None
+        if len(argv) == 4:
+            if argv[2] != "--seed":
+                _print_usage()
+                return
+            try:
+                seed = int(argv[3])
+            except ValueError:
+                _print_usage()
+                return
+        _inspect(argv[1], seed=seed)
     elif cmd == "tasks":
         tasks = rl.generate_tasks()
         print(f"Generated {len(tasks)} tasks.")
